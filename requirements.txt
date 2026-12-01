@@ -1,2 +1,6 @@
 streamlit>=1.40
 pandas>=2.2
+requests
+beautifulsoup4
+ddgs
+pypdf
