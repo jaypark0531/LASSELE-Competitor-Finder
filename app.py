@@ -36,6 +36,15 @@ BRANDS = {
         "listing_urls": [
             "https://hoshizaki.com.ph/product-category/refrigeration/",
         ],
+        "verified_products": [
+            ("https://www.hoshizaki-sea.com/product/hr-146mc-sg-premier-upright-glass-door-refrigerator-copy/", "HR-146MC-SG PREMIER UPRIGHT GLASS DOOR REFRIGERATOR"),
+            ("https://www.hoshizaki-sea.com/product/hr-78mc-sld-premier-upright-long-solid-door-refrigerator/", "HR-78MC-SLD PREMIER UPRIGHT LONG SOLID DOOR REFRIGERATOR"),
+            ("https://www.hoshizaki-sea.com/product/hr-148ma-s-a-fit-upright-long-solid-door-refrigerator/", "HR-148MA-S A-FIT UPRIGHT LONG SOLID DOOR REFRIGERATOR"),
+            ("https://www.hoshizaki-sea.com/product/hr-128ma-s-a-fit-upright-long-solid-door-refrigerator/", "HR-128MA-S A-FIT UPRIGHT LONG SOLID DOOR REFRIGERATOR"),
+            ("https://www.hoshizaki-sea.com/product/hf-128ma-s-a-fit-upright-long-solid-door-freezer/", "HF-128MA-S A-FIT UPRIGHT LONG SOLID DOOR FREEZER"),
+            ("https://www.hoshizaki-sea.com/product/hr-78ma-s-a-fit-upright-long-solid-door-refrigerator/", "HR-78MA-S A-FIT UPRIGHT LONG SOLID DOOR REFRIGERATOR"),
+            ("https://www.hoshizaki-sea.com/product/hf-78ma-s-a-fit-upright-long-solid-door-freezer/", "HF-78MA-S A-FIT UPRIGHT LONG SOLID DOOR FREEZER"),
+        ],
         "search_terms": [
             "upright refrigerator freezer",
             "upright solid door refrigerator freezer",
@@ -47,6 +56,11 @@ BRANDS = {
         "search_label": "Atosa",
         "listing_urls": [
             "https://atosausa.com/products/reach-ins/",
+        ],
+        "verified_products": [
+            ("https://atosausa.com/product/mbf8005gr-top-mount-two-2-door-reach-in-refrigerator/", "MBF8005GR Top Mount Two (2) Door Reach-in Refrigerator"),
+            ("https://atosausa.com/product/mbf8006gr-top-mount-three-3-door-reach-in-refrigerator/", "MBF8006GR Top Mount Three (3) Door Reach-in Refrigerator"),
+            ("https://atosausa.com/product/mbf8011gr-top-mount-four-4-divided-door-reach-in-refrigerator/", "MBF8011GR Top Mount Four (4) Divided Door Reach-in Refrigerator"),
         ],
         "search_terms": [
             "commercial upright reach-in refrigerator",
@@ -336,6 +350,12 @@ def find_candidate_urls(brand, config, shape):
     domains = config["domains"]
     candidates = {}
 
+    # Seed pages that have been checked on the brand's official website.
+    # This prevents search-engine indexing gaps from producing an empty result.
+    for url, label in config.get("verified_products", []):
+        if allowed_official_url(url, domains):
+            candidates[url] = label
+
     # First use the brand's own product listing pages, not only search engines.
     for listing_url in config.get("listing_urls", []):
         for url, label in extract_listing_links(listing_url, domains, shape):
@@ -386,23 +406,54 @@ def analyze_candidate(brand, url, listing_context, required_shape):
 def search_brand(brand, config, shape):
     candidates = find_candidate_urls(brand, config, shape)
     rows = []
+    fetched_pages = 0
+    shape_matches = 0
+
+    def inspect_one(url, label):
+        text = page_text(url)
+        if not text:
+            return {"status": "fetch_failed", "row": None}
+        combined_context = clean_text((label or "") + " " + text)
+        detected_shape = extract_product_shape(combined_context, url)
+        if detected_shape != shape:
+            return {"status": "shape_mismatch", "row": None}
+        return {
+            "status": "matched",
+            "row": {
+                "브랜드": brand,
+                "모델명": extract_model(text + " " + label, url),
+                "제품 형태": detected_shape,
+                "도어 수": extract_door_count(combined_context),
+                "도어 형태": extract_door_style(combined_context),
+                "크기 (W×D×H)": extract_dimension(text),
+                "온도 범위": extract_temperature(text),
+                "냉매": extract_refrigerant(text),
+                "공식 제품 페이지": url,
+                "_url": url,
+            }
+        }
+
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-        futures = [
-            pool.submit(analyze_candidate, brand, url, label, shape)
-            for url, label in candidates
-        ]
+        futures = [pool.submit(inspect_one, url, label) for url, label in candidates]
         for future in concurrent.futures.as_completed(futures):
             try:
-                row = future.result()
-                if row:
-                    rows.append(row)
+                outcome = future.result()
+                if outcome["status"] == "fetch_failed":
+                    continue
+                fetched_pages += 1
+                if outcome["status"] == "matched":
+                    shape_matches += 1
+                    rows.append(outcome["row"])
             except Exception:
                 pass
 
-    unique = {}
-    for row in rows:
-        unique[row["_url"]] = row
-    return list(unique.values())
+    unique = {row["_url"]: row for row in rows}
+    diagnostics = {
+        "후보 주소": len(candidates),
+        "상세 페이지 읽기 성공": fetched_pages,
+        "형태 일치": shape_matches,
+    }
+    return list(unique.values()), diagnostics
 
 
 # ----------------------- user interface -----------------------
@@ -441,6 +492,7 @@ st.info(f"검색 기준: **{shape}** 제품만 검색합니다. 다른 형태의
 
 if st.button("경쟁사 제품 검색", type="primary", disabled=not selected_brands, use_container_width=True):
     all_results = {}
+    all_diagnostics = {}
     progress = st.progress(0)
     status = st.empty()
     total = len(selected_brands)
@@ -453,14 +505,16 @@ if st.button("경쟁사 제품 검색", type="primary", disabled=not selected_br
         for future in concurrent.futures.as_completed(future_map):
             brand = future_map[future]
             try:
-                all_results[brand] = future.result()
+                all_results[brand], all_diagnostics[brand] = future.result()
             except Exception:
                 all_results[brand] = []
+                all_diagnostics[brand] = {"후보 주소": 0, "상세 페이지 읽기 성공": 0, "형태 일치": 0}
             done += 1
             progress.progress(done / total)
             status.write(f"{brand} 검색 완료 ({done}/{total})")
 
     st.session_state["search_results"] = all_results
+    st.session_state["search_diagnostics"] = all_diagnostics
     st.session_state["search_model"] = selected_model
     st.session_state["search_shape"] = shape
     st.session_state["searched_brands"] = selected_brands
@@ -477,6 +531,13 @@ if "search_results" in st.session_state:
         for brand in shown_brands:
             brand_rows = results.get(brand, [])
             st.markdown(f"### {brand}")
+            diagnostic = st.session_state.get("search_diagnostics", {}).get(brand, {})
+            if diagnostic:
+                st.caption(
+                    f"후보 주소 {diagnostic.get('후보 주소', 0)}개 · "
+                    f"상세 페이지 읽기 성공 {diagnostic.get('상세 페이지 읽기 성공', 0)}개 · "
+                    f"형태 일치 {diagnostic.get('형태 일치', 0)}개"
+                )
             if brand_rows:
                 df = pd.DataFrame(brand_rows).drop(columns=["_url"], errors="ignore")
                 st.dataframe(
