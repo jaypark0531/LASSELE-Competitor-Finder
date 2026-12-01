@@ -275,7 +275,7 @@ with st.sidebar:
     brands = st.multiselect(
         "검색할 브랜드",
         ["TURBO AIR", "TRUE", "HOSHIZAKI", "ATOSA", "DUKER", "NEIXER"],
-        default=["TURBO AIR", "TRUE", "ATOSA"],
+        default=[],
     )
 
 p = PRODUCTS[selected_model]
