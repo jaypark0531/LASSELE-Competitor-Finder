@@ -1,5 +1,4 @@
 import re
-import time
 import concurrent.futures
 from urllib.parse import urljoin, urlparse
 
@@ -19,7 +18,7 @@ st.set_page_config(page_title="LASSELE Competitor Finder", page_icon="❄️", l
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36"
 }
-TIMEOUT = 12
+TIMEOUT = 15
 CACHE_TTL = 1800
 
 LASSELE_LIST_URL = "https://www.bluenix.com/en/m21_list.php?cate=1"
@@ -28,60 +27,96 @@ LASSELE_MODELS = [
     "LF-681PC", "LF-1381PC", "LRF-1382PC"
 ]
 
-# Official domains used as search boundaries.
-# Hoshizaki is intentionally set to the Philippines official site per user request.
+# Hoshizaki's Philippines site links its product detail pages to the
+# official Hoshizaki Southeast Asia domain. Both are accepted as official.
 BRANDS = {
     "HOSHIZAKI": {
-        "domains": ["hoshizaki.com.ph"],
+        "domains": ["hoshizaki.com.ph", "hoshizaki-sea.com"],
         "search_label": "Hoshizaki Philippines",
+        "listing_urls": [
+            "https://hoshizaki.com.ph/product-category/refrigeration/",
+        ],
+        "search_terms": [
+            "upright refrigerator freezer",
+            "upright solid door refrigerator freezer",
+            "upright glass door refrigerator freezer",
+        ],
     },
     "ATOSA": {
-        "domains": ["atosausa.com"],
+        "domains": ["atosausa.com", "www.atosausa.com"],
         "search_label": "Atosa",
+        "listing_urls": [
+            "https://atosausa.com/products/reach-ins/",
+        ],
+        "search_terms": [
+            "commercial upright reach-in refrigerator",
+            "commercial upright reach-in freezer",
+            "solid door reach-in refrigerator freezer",
+            "glass door reach-in refrigerator freezer",
+        ],
     },
     "DUKERS": {
         "domains": ["dukersappliances.com"],
         "search_label": "Dukers",
+        "listing_urls": [],
+        "search_terms": ["commercial upright refrigerator freezer solid door"],
     },
     "NEIXER": {
         "domains": ["neixer.com"],
         "search_label": "Neixer",
+        "listing_urls": [],
+        "search_terms": ["commercial upright refrigerator freezer"],
     },
     "TRUE": {
         "domains": ["truemfg.com"],
         "search_label": "True Manufacturing",
+        "listing_urls": [],
+        "search_terms": ["commercial reach-in refrigerator freezer solid door"],
     },
     "TURBO AIR": {
         "domains": ["turboairinc.com"],
         "search_label": "Turbo Air",
+        "listing_urls": [],
+        "search_terms": ["commercial upright refrigerator freezer solid door"],
     },
 }
 
 st.markdown("""
 <style>
-    .main .block-container {padding-top: 1.5rem; max-width: 1500px;}
-    h1 {letter-spacing: -0.04em;}
-    div[data-testid="stMetric"] {background: #f6f8fa; padding: 12px; border-radius: 10px;}
+.main .block-container {padding-top: 1.5rem; max-width: 1500px;}
+h1 {letter-spacing: -0.04em;}
+div[data-testid="stMetric"] {background: #f6f8fa; padding: 12px; border-radius: 10px;}
 </style>
 """, unsafe_allow_html=True)
 
 st.title("❄️ LASSELE Competitor Finder")
 st.caption("공식 홈페이지에서 확인 가능한 제품 정보만 수집합니다. 확인되지 않은 사양은 추측하지 않습니다.")
 
-# ----------------------- extraction helpers -----------------------
 
-def clean_text(s):
-    return re.sub(r"\s+", " ", s or "").strip()
+# ----------------------- common helpers -----------------------
+
+def clean_text(value):
+    return re.sub(r"\s+", " ", value or "").strip()
+
+
+def fetch_response(url):
+    try:
+        response = requests.get(url, headers=HEADERS, timeout=TIMEOUT)
+        response.raise_for_status()
+        return response
+    except requests.RequestException:
+        return None
+
 
 def fetch_page(url):
-    try:
-        r = requests.get(url, headers=HEADERS, timeout=TIMEOUT)
-        r.raise_for_status()
-        if "text/html" not in r.headers.get("Content-Type", ""):
-            return ""
-        return r.text
-    except Exception:
+    response = fetch_response(url)
+    if not response:
         return ""
+    content_type = response.headers.get("Content-Type", "").lower()
+    if "text/html" not in content_type:
+        return ""
+    return response.text
+
 
 def page_text(url):
     html = fetch_page(url)
@@ -92,83 +127,122 @@ def page_text(url):
         tag.decompose()
     return clean_text(soup.get_text(" ", strip=True))
 
+
+def allowed_official_url(url, domains):
+    try:
+        host = urlparse(url).netloc.lower().split(":")[0]
+        return any(host == domain or host.endswith("." + domain) for domain in domains)
+    except Exception:
+        return False
+
+
 def extract_model(text, url=""):
-    candidates = re.findall(r"\b[A-Z]{1,6}[- ]?\d{2,5}[A-Z0-9-]*\b", (text or "").upper())
-    if candidates:
-        # Prefer model-like tokens that contain both letters and digits.
-        return candidates[0].replace(" ", "-")
+    text = (text or "").upper()
+    patterns = [
+        r"\b[A-Z]{1,6}-[A-Z0-9]{2,}(?:-[A-Z0-9]+)*\b",
+        r"\b[A-Z]{1,5}\d{2,5}[A-Z0-9-]*\b",
+    ]
+    for pattern in patterns:
+        matches = re.findall(pattern, text)
+        if matches:
+            # Avoid generic electrical/refrigerant strings.
+            for candidate in matches:
+                if re.search(r"[A-Z]", candidate) and re.search(r"\d", candidate):
+                    return candidate
     tail = urlparse(url).path.rstrip("/").split("/")[-1]
     return tail[:80] if tail else "모델명 확인 필요"
 
+
 def extract_dimension(text):
     patterns = [
-        r"(?:W\s*[x×]\s*D\s*[x×]\s*H|Dimensions?|Exterior Dimensions?)[^\d]{0,30}(\d{3,4}\s*[x×]\s*\d{3,4}\s*[x×]\s*\d{3,4}\s*mm)",
+        r"(?:outside dimensions?|exterior dimensions?|dimensions?|w\s*[x×]\s*d\s*[x×]\s*h)[^\d]{0,35}(\d{3,4}\s*[x×]\s*\d{3,4}\s*[x×]\s*\d{3,4}(?:\s*\([^)]*\))?\s*mm)",
         r"\b(\d{3,4}\s*[x×]\s*\d{3,4}\s*[x×]\s*\d{3,4})\s*mm\b",
     ]
-    for p in patterns:
-        m = re.search(p, text, re.I)
-        if m:
-            return re.sub(r"\s+", "", m.group(1)).replace("×", " x ")
+    for pattern in patterns:
+        match = re.search(pattern, text or "", re.I)
+        if match:
+            return re.sub(r"\s+", " ", match.group(1)).replace("×", " x ")
     return "확인 필요"
+
 
 def extract_temperature(text):
     patterns = [
-        r"(?:temperature range|range of temperature|operating temperature|temp\.? range)[^\-+\d]{0,20}([-+]?\d{1,2}\s*(?:to|~|–|-)\s*[-+]?\d{1,2}\s*°?\s*[CF])",
+        r"(?:temperature setting|temperature range|range of temperature|operating temperature|temp\.?\s*range)[^+\-\d]{0,25}([-+]?\d{1,2}\s*°?\s*[CF]?\s*(?:to|~|–|-)\s*[-+]?\d{1,2}\s*°?\s*[CF])",
         r"([-+]?\d{1,2}\s*°\s*[CF]\s*(?:to|~|–|-)\s*[-+]?\d{1,2}\s*°\s*[CF])",
     ]
-    for p in patterns:
-        m = re.search(p, text, re.I)
-        if m:
-            return clean_text(m.group(1))
+    for pattern in patterns:
+        match = re.search(pattern, text or "", re.I)
+        if match:
+            return clean_text(match.group(1))
     return "확인 필요"
+
 
 def extract_refrigerant(text):
-    m = re.search(r"\b(R\s*-?\s*(?:290|600a|134a|404A|410A|448A|449A|452A|513A|1234yf))\b", text, re.I)
-    return re.sub(r"\s+", "", m.group(1)).upper().replace("R-", "R") if m else "확인 필요"
+    match = re.search(
+        r"\b(R\s*-?\s*(?:290|600a|134a|404A|410A|448A|449A|452A|513A|1234yf))\b",
+        text or "", re.I
+    )
+    return re.sub(r"\s+", "", match.group(1)).upper().replace("R-", "R") if match else "확인 필요"
+
 
 def extract_door_count(text):
+    t = (text or "").lower()
+    # Handles formats such as "Two (2) Door", "4-door", "4 doors".
     patterns = [
-        r"\b([1-6])\s*(?:solid\s*)?(?:swing\s*)?doors?\b",
+        r"\b(one|two|three|four|five|six)\s*\(\s*([1-6])\s*\)\s*(?:full\s*)?(?:half\s*)?doors?\b",
+        r"\b([1-6])\s*(?:full\s*)?(?:half\s*)?(?:solid\s*)?(?:swing\s*)?doors?\b",
         r"\b([1-6])[- ]door\b",
         r"\bdoors?\s*[:\-]?\s*([1-6])\b",
-        r"\b(two|three|four|six)\s+doors?\b",
+        r"\b(one|two|three|four|five|six)\s+doors?\b",
     ]
-    words = {"two": "2", "three": "3", "four": "4", "six": "6"}
-    for p in patterns:
-        m = re.search(p, text, re.I)
-        if m:
-            v = m.group(1).lower()
-            return (words.get(v, v) + "도어")
+    words = {"one": "1", "two": "2", "three": "3", "four": "4", "five": "5", "six": "6"}
+    for index, pattern in enumerate(patterns):
+        match = re.search(pattern, t, re.I)
+        if match:
+            value = match.group(2) if index == 0 else match.group(1)
+            value = words.get(value.lower(), value)
+            return value + "도어"
     return "확인 필요"
+
 
 def extract_door_style(text):
     t = (text or "").lower()
-    solid = any(x in t for x in ["solid door", "stainless steel door", "stainless door"])
-    glass = any(x in t for x in ["glass door", "display door", "transparent door"])
+    solid_terms = ["solid door", "solid-door", "long solid door", "stainless steel door", "stainless door"]
+    glass_terms = ["glass door", "glass-door", "glazed door", "display door", "transparent door"]
+    solid = any(term in t for term in solid_terms)
+    glass = any(term in t for term in glass_terms)
     if solid and not glass:
         return "솔리드도어"
     if glass and not solid:
         return "유리문"
     return "형태 확인 필요"
 
+
 def extract_product_shape(text, url=""):
-    t = ((text or "") + " " + (url or "")).lower()
+    # Listing title / product heading is stronger evidence than the full
+    # description. Some Hoshizaki descriptions contain generic "undercounter"
+    # wording even on products whose official title/category is UPRIGHT.
+    leading = (text or "")[:350].lower()
+    address = (url or "").lower()
     upright_terms = ["upright", "reach-in", "reach in", "vertical refrigerator", "vertical freezer"]
-    table_terms = ["undercounter", "under-counter", "worktop", "counter refrigerator", "counter freezer", "prep table"]
-    upright = any(x in t for x in upright_terms)
-    table = any(x in t for x in table_terms)
-    if upright and not table:
+    table_terms = ["undercounter", "under-counter", "worktop", "prep table"]
+
+    leading_upright = any(term in leading for term in upright_terms)
+    leading_table = any(term in leading for term in table_terms)
+    if leading_upright and not leading_table:
         return "수직형"
-    if table and not upright:
+    if leading_table and not leading_upright:
+        return "테이블형"
+
+    # Use URL path as a second explicit signal.
+    path_upright = any(term in address for term in ["upright", "reach-in", "reach-in"])
+    path_table = any(term in address for term in ["undercounter", "under-counter", "worktop", "prep-table"])
+    if path_upright and not path_table:
+        return "수직형"
+    if path_table and not path_upright:
         return "테이블형"
     return "형태 확인 필요"
 
-def allowed_official_url(url, domains):
-    try:
-        host = urlparse(url).netloc.lower().split(":")[0]
-        return any(host == d or host.endswith("." + d) for d in domains)
-    except Exception:
-        return False
 
 # ----------------------- LASSELE reference -----------------------
 
@@ -179,9 +253,9 @@ def load_lassele_reference():
         return {}
     soup = BeautifulSoup(html, "html.parser")
     links = {}
-    for a in soup.find_all("a", href=True):
-        label = clean_text(a.get_text(" ", strip=True)).upper()
-        href = urljoin(LASSELE_LIST_URL, a["href"])
+    for anchor in soup.find_all("a", href=True):
+        label = clean_text(anchor.get_text(" ", strip=True)).upper()
+        href = urljoin(LASSELE_LIST_URL, anchor["href"])
         for model in LASSELE_MODELS:
             if model in label or model in href.upper():
                 if "bluenix.com" in urlparse(href).netloc:
@@ -191,8 +265,7 @@ def load_lassele_reference():
     for model in LASSELE_MODELS:
         url = links.get(model, LASSELE_LIST_URL)
         txt = page_text(url) if url != LASSELE_LIST_URL else ""
-        # Product category is directly confirmed by the official upright listing.
-        row = {
+        result[model] = {
             "model": model,
             "shape": "수직형",
             "door_count": extract_door_count(txt) if txt else "확인 필요",
@@ -203,9 +276,8 @@ def load_lassele_reference():
             "url": url,
             "source": "LASSELE 공식 홈페이지",
         }
-        result[model] = row
 
-    # Explicitly verified from the user's correction and LASSELE model category.
+    # User-confirmed reference specification.
     result["LR-1381PC"].update({
         "shape": "수직형",
         "door_count": "4도어",
@@ -213,46 +285,96 @@ def load_lassele_reference():
     })
     return result
 
-# ----------------------- competitor search -----------------------
+
+# ----------------------- official listing crawlers -----------------------
+
+def extract_listing_links(listing_url, domains, shape):
+    html = fetch_page(listing_url)
+    if not html:
+        return []
+    soup = BeautifulSoup(html, "html.parser")
+    found = []
+    for anchor in soup.find_all("a", href=True):
+        url = urljoin(listing_url, anchor["href"]).split("#")[0]
+        if not allowed_official_url(url, domains):
+            continue
+        label = clean_text(anchor.get_text(" ", strip=True))
+        image_alt = ""
+        image = anchor.find("img")
+        if image:
+            image_alt = clean_text(image.get("alt", ""))
+        context = clean_text(label + " " + image_alt)
+
+        if not context or url.rstrip("/") == listing_url.rstrip("/"):
+            continue
+        if any(skip in url.lower() for skip in ["/tag/", "/category/", "/author/", "/cart", "/checkout", "/my-account"]):
+            continue
+
+        # Product listing context is useful for shape classification.
+        if shape == "수직형":
+            if not re.search(r"upright|reach[\s-]?in|vertical", context, re.I):
+                continue
+        elif shape == "테이블형":
+            if not re.search(r"undercounter|under[\s-]?counter|worktop|prep[\s-]?table", context, re.I):
+                continue
+
+        if url not in [item[0] for item in found]:
+            found.append((url, context))
+    return found
+
 
 @st.cache_data(ttl=CACHE_TTL, show_spinner=False)
 def ddgs_search(query, domain):
     try:
         with DDGS() as ddgs:
-            rows = list(ddgs.text(f"site:{domain} {query}", max_results=8))
-        return rows
+            return list(ddgs.text(f"site:{domain} {query}", max_results=10))
     except Exception:
         return []
 
-def find_candidate_urls(brand, domains, shape):
-    shape_query = "commercial upright reach-in refrigerator freezer" if shape == "수직형" else "commercial undercounter worktop refrigerator freezer"
-    urls = []
-    for domain in domains:
-        rows = ddgs_search(f"{shape_query} product specifications", domain)
-        for item in rows:
-            url = item.get("href") or item.get("url") or ""
-            if url and allowed_official_url(url, domains):
-                if url not in urls:
-                    urls.append(url)
-    return urls[:10]
 
-def analyze_candidate(brand, url, required_shape):
+def find_candidate_urls(brand, config, shape):
+    domains = config["domains"]
+    candidates = {}
+
+    # First use the brand's own product listing pages, not only search engines.
+    for listing_url in config.get("listing_urls", []):
+        for url, label in extract_listing_links(listing_url, domains, shape):
+            candidates[url] = label
+
+    # Search-engine discovery supplements official category crawling.
+    for domain in domains:
+        for term in config.get("search_terms", []):
+            shape_term = "upright reach-in" if shape == "수직형" else "undercounter worktop"
+            query = f"commercial {shape_term} {term} product specifications"
+            for item in ddgs_search(query, domain):
+                url = item.get("href") or item.get("url") or ""
+                if url and allowed_official_url(url, domains):
+                    label = clean_text((item.get("title") or "") + " " + (item.get("body") or ""))
+                    candidates.setdefault(url, label)
+
+    return list(candidates.items())[:35]
+
+
+def analyze_candidate(brand, url, listing_context, required_shape):
     text = page_text(url)
     if not text:
         return None
-    shape = extract_product_shape(text, url)
-    # Keep only products explicitly identified as the selected product shape.
-    # Unknown product types are excluded rather than guessed.
+
+    combined_context = clean_text((listing_context or "") + " " + text)
+    shape = extract_product_shape(combined_context, url)
+
+    # Category/listing label can explicitly identify shape even if detail
+    # page omits the word "upright".
     if shape != required_shape:
         return None
 
-    model = extract_model(text, url)
+    model = extract_model(text + " " + listing_context, url)
     return {
         "브랜드": brand,
         "모델명": model,
         "제품 형태": shape,
-        "도어 수": extract_door_count(text),
-        "도어 형태": extract_door_style(text),
+        "도어 수": extract_door_count(combined_context),
+        "도어 형태": extract_door_style(combined_context),
         "크기 (W×D×H)": extract_dimension(text),
         "온도 범위": extract_temperature(text),
         "냉매": extract_refrigerant(text),
@@ -260,11 +382,15 @@ def analyze_candidate(brand, url, required_shape):
         "_url": url,
     }
 
-def search_brand(brand, domains, shape):
-    urls = find_candidate_urls(brand, domains, shape)
+
+def search_brand(brand, config, shape):
+    candidates = find_candidate_urls(brand, config, shape)
     rows = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
-        futures = [pool.submit(analyze_candidate, brand, url, shape) for url in urls]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        futures = [
+            pool.submit(analyze_candidate, brand, url, label, shape)
+            for url, label in candidates
+        ]
         for future in concurrent.futures.as_completed(futures):
             try:
                 row = future.result()
@@ -272,11 +398,12 @@ def search_brand(brand, domains, shape):
                     rows.append(row)
             except Exception:
                 pass
-    # De-duplicate by official page URL.
+
     unique = {}
     for row in rows:
         unique[row["_url"]] = row
     return list(unique.values())
+
 
 # ----------------------- user interface -----------------------
 
@@ -309,12 +436,8 @@ spec_cols[2].metric("도어 형태", ref["door_style"])
 spec_cols[3].metric("크기", ref["dimensions"])
 st.markdown(f"[LASSELE 공식 제품 페이지]({ref['url']})")
 
-# Required shape is selected from verified LASSELE product category.
 shape = ref["shape"]
-if shape == "형태 확인 필요":
-    st.error("LASSELE 기준 제품의 형태를 공식 자료에서 확인할 수 없어 검색을 중단했습니다.")
-else:
-    st.info(f"검색 기준: **{shape}** 제품만 검색합니다. 다른 형태의 제품은 결과에서 제외합니다.")
+st.info(f"검색 기준: **{shape}** 제품만 검색합니다. 다른 형태의 제품은 결과에서 제외합니다.")
 
 if st.button("경쟁사 제품 검색", type="primary", disabled=not selected_brands, use_container_width=True):
     all_results = {}
@@ -323,7 +446,7 @@ if st.button("경쟁사 제품 검색", type="primary", disabled=not selected_br
     total = len(selected_brands)
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, total)) as pool:
         future_map = {
-            pool.submit(search_brand, brand, BRANDS[brand]["domains"], shape): brand
+            pool.submit(search_brand, brand, BRANDS[brand], shape): brand
             for brand in selected_brands
         }
         done = 0
@@ -340,16 +463,18 @@ if st.button("경쟁사 제품 검색", type="primary", disabled=not selected_br
     st.session_state["search_results"] = all_results
     st.session_state["search_model"] = selected_model
     st.session_state["search_shape"] = shape
+    st.session_state["searched_brands"] = selected_brands
 
 if "search_results" in st.session_state:
     if st.session_state.get("search_model") != selected_model or st.session_state.get("search_shape") != shape:
         st.warning("기준 모델이 변경되었습니다. 변경된 기준으로 다시 검색해 주세요.")
     else:
         results = st.session_state["search_results"]
-        count = sum(len(v) for v in results.values())
+        shown_brands = st.session_state.get("searched_brands", selected_brands)
+        count = sum(len(rows) for rows in results.values())
         st.subheader("검색 결과")
         st.metric("확인된 공식 제품 후보", count)
-        for brand in selected_brands:
+        for brand in shown_brands:
             brand_rows = results.get(brand, [])
             st.markdown(f"### {brand}")
             if brand_rows:
@@ -359,11 +484,20 @@ if "search_results" in st.session_state:
                     use_container_width=True,
                     hide_index=True,
                     column_config={
-                        "공식 제품 페이지": st.column_config.LinkColumn("공식 제품 페이지", display_text="페이지 열기")
+                        "공식 제품 페이지": st.column_config.LinkColumn(
+                            "공식 제품 페이지", display_text="페이지 열기"
+                        )
                     }
                 )
             else:
-                st.info(f"{brand}: 선택한 제품 형태로 공식 사이트에서 확인 가능한 후보를 찾지 못했습니다. 검색 결과가 없다는 뜻이지, 해당 형태의 제품이 없다는 뜻은 아닙니다.")
+                st.info(
+                    f"{brand}: 공식 사이트에서 선택한 제품 형태의 후보를 자동 수집하지 못했습니다. "
+                    "제품이 없다는 의미는 아닙니다."
+                )
 
 st.divider()
-st.caption("주의: 이 도구는 공식 사이트에서 찾은 후보를 보조적으로 분류합니다. 도어 수·도어 형태·크기·온도·냉매가 페이지에 명시되지 않으면 '확인 필요'로 남깁니다. 검색 엔진 결과 및 공식 페이지 구조 변경에 따라 검색 누락이 발생할 수 있습니다.")
+st.caption(
+    "주의: 공식 제품 목록과 상세 페이지의 공개 텍스트를 수집합니다. "
+    "페이지 구조 변경, 국가별 사이트 차이, 검색엔진 색인 상태에 따라 일부 제품이 누락될 수 있습니다. "
+    "명시적으로 확인되지 않은 사양은 '확인 필요'로 표시합니다."
+)
